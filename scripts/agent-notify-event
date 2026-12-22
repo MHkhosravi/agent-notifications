@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Append a compact, privacy-safe lifecycle record to ~/.cache/agent-notifications.
+# Suitable for headless HPC login and compute nodes.
+# Records 7 tab-separated columns:
+#   event_id  agent  event  source_node  message  project  tmux_ctx
+# Never logs prompts, full paths, transcript content, credentials, or model output.
+
+if [[ ${CLAUDE_MEM_INTERNAL-} == 1 ]]; then
+    exit 0
+fi
+
+event_key=${1-}
+case "$event_key" in
+    claude-complete)
+        agent=claude
+        event=complete
+        message='Task completed.'
+        ;;
+    claude-attention)
+        agent=claude
+        event=attention
+        message='Permission or input required.'
+        ;;
+    codex-complete)
+        agent=codex
+        event=complete
+        message='Task completed.'
+        ;;
+    codex-stop)
+        agent=codex
+        event=complete
+        message='Task completed.'
+        ;;
+    codex-attention)
+        agent=codex
+        event=attention
+        message='Permission required.'
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+cwd=${PWD-}
+ntype=
+
+if command -v python3 >/dev/null 2>&1; then
+    if [[ "$event_key" == codex-complete ]]; then
+        parsed=$(python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict) or data.get("type") != "agent-turn-complete":
+    sys.exit(2)
+cwd = data.get("cwd") or ""
+print(str(cwd).replace("\t", " ").replace("\n", " "))
+' "${2-}" 2>/dev/null)
+        py_rc=$?
+        if (( py_rc == 2 )); then
+            exit 0
+        elif (( py_rc == 0 )) && [[ -n "$parsed" ]]; then
+            cwd=$parsed
+        fi
+    elif [[ ! -t 0 ]]; then
+        IFS=$'\t' read -r parsed_cwd parsed_ntype < <(python3 -c '
+import json, select, sys
+try:
+    r, _, _ = select.select([sys.stdin], [], [], 0.2)
+    if not r:
+        sys.exit(0)
+    raw = sys.stdin.read(65536)
+    if not raw.strip():
+        sys.exit(0)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        sys.exit(0)
+    cwd = str(data.get("cwd") or "").replace("\t", " ").replace("\n", " ")
+    ntype = str(data.get("notification_type") or "").replace("\t", " ").replace("\n", " ")
+    print(f"{cwd}\t{ntype}")
+except Exception:
+    pass
+' 2>/dev/null) || true
+        [[ -n "${parsed_cwd-}" ]] && cwd=$parsed_cwd
+        [[ -n "${parsed_ntype-}" ]] && ntype=$parsed_ntype
+    fi
+fi
+
+if [[ "$event_key" == claude-attention && -n "$ntype" ]]; then
+    case "$ntype" in
+        permission_prompt) message='Permission required.' ;;
+        elicitation_dialog) message='Input required.' ;;
+        idle_prompt) message='Waiting for input.' ;;
+    esac
+fi
+
+# Derive short project name (git repo basename if fast, else cwd basename).
+project='-'
+if [[ -n "$cwd" ]]; then
+    if [[ "$cwd" == "$HOME" || "$cwd" == "$HOME/" ]]; then
+        project='~'
+    else
+        proj_root=''
+        if command -v git >/dev/null 2>&1; then
+            if command -v timeout >/dev/null 2>&1; then
+                proj_root=$(timeout 1 git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)
+            else
+                proj_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)
+            fi
+        fi
+        if [[ -n "$proj_root" ]]; then
+            project=${proj_root%/}
+            project=${project##*/}
+        else
+            project=${cwd%/}
+            project=${project##*/}
+        fi
+        project=$(printf '%s' "$project" | tr -cd 'A-Za-z0-9._ -' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-48)
+        [[ -n "$project" ]] || project='-'
+    fi
+fi
+
+# Derive tmux context if inside tmux.
+tmux_ctx='-'
+if [[ -n "${TMUX-}" ]] && command -v tmux >/dev/null 2>&1; then
+    if [[ -n "${TMUX_PANE-}" ]]; then
+        raw_tmux=$(tmux display-message -p -t "$TMUX_PANE" '#S:#I(#W)' 2>/dev/null || true)
+    else
+        raw_tmux=$(tmux display-message -p '#S:#I(#W)' 2>/dev/null || true)
+    fi
+    raw_tmux=$(printf '%s' "$raw_tmux" | tr -cd 'A-Za-z0-9._:/() -' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-48)
+    [[ -n "$raw_tmux" ]] && tmux_ctx=$raw_tmux
+fi
+
+if [[ "${AGENT_NOTIFY_DRY_RUN-0}" == 1 ]]; then
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        IFS= read -r event_id </proc/sys/kernel/random/uuid
+    else
+        event_id="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM:-0}"
+    fi
+    source_node=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf unknown)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$event_id" "$agent" "$event" "$source_node" "$message" "$project" "$tmux_ctx"
+    exit 0
+fi
+
+umask 077
+event_dir="$HOME/.cache"
+event_file="$event_dir/agent-notifications"
+/bin/mkdir -p -- "$event_dir" || exit 1
+/usr/bin/touch -- "$event_file" || exit 1
+/bin/chmod 600 -- "$event_file" 2>/dev/null || true
+
+if [[ -r /proc/sys/kernel/random/uuid ]]; then
+    IFS= read -r event_id </proc/sys/kernel/random/uuid
+else
+    event_id="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM:-0}"
+fi
+source_node=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf unknown)
+
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$event_id" "$agent" "$event" "$source_node" "$message" "$project" "$tmux_ctx" >>"$event_file"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Remote Claude Code and Codex desktop notification bridge
+After=network-online.target dbus.service agent-notify-daemon.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agent-notification-bridge
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

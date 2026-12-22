@@ -1,0 +1,22 @@
+[project]
+name = "agent-notifications"
+version = "0.1.0"
+description = "Dedicated, logo-first GTK3 notification bar, click-to-focus, auto-clear, and window back navigation for local and SSH AI agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+agent-notify-daemon = "agent_notifications.daemon:main"
+agent-notify-local = "agent_notifications.cli_notify:main"
+agent-notify-back = "agent_notifications.cli_control:main_back"
+agent-notify-bar = "agent_notifications.cli_control:main_bar"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

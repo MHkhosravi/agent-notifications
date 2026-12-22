@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+set -uo pipefail
+export LC_ALL=C
+
+hosts_file="$HOME/.config/agent-notifications/hosts"
+state_dir="$HOME/.local/state/agent-notifications"
+mkdir -p -- "$state_dir"
+
+# Reconnect policy (seconds). Overridable from the environment for testing.
+backoff_min=${BRIDGE_BACKOFF_MIN:-10}
+backoff_max=${BRIDGE_BACKOFF_MAX:-1800}
+healthy_secs=${BRIDGE_HEALTHY_SECS:-60}
+giveup_after=${BRIDGE_GIVEUP_AFTER:-5}
+park_secs=${BRIDGE_PARK_SECS:-21600}
+poll_secs=${BRIDGE_POLL_SECS:-60}
+
+log() {
+    printf '%s %s\n' "$(date -Is)" "$*" >&2
+}
+
+if [[ ! -r "$hosts_file" ]]; then
+    log "Host configuration is missing: $hosts_file"
+    exit 1
+fi
+
+# Avoid duplicate bridge instances if the script is launched outside systemd.
+exec 9>"$state_dir/bridge.lock"
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    log 'Another notification bridge instance is already running.'
+    exit 0
+fi
+
+write_offset() {
+    local file=$1 value=$2 temporary
+    temporary="$file.tmp.$$"
+    printf '%s\n' "$value" >"$temporary"
+    mv -f -- "$temporary" "$file"
+}
+
+remember_event() {
+    local seen_file=$1 event_id=$2 temporary count
+    printf '%s\n' "$event_id" >>"$seen_file"
+    count=$(wc -l <"$seen_file")
+    if (( count > 2500 )); then
+        temporary="$seen_file.tmp.$$"
+        tail -n 2000 -- "$seen_file" >"$temporary"
+        mv -f -- "$temporary" "$seen_file"
+    fi
+}
+
+show_notification() {
+    local label=$1 alias=$2 agent=$3 event=$4 source_node=$5 message=$6 project=${7-} tmux_ctx=${8-}
+    local display_agent title body urgency icon runtime_dir
+    if [[ -e "$state_dir/disabled" ]]; then
+        log "Suppressed $agent/$event from $label while notifications are disabled."
+        return 0
+    fi
+    case "$agent" in
+        claude) display_agent='Claude Code' ;;
+        codex) display_agent='Codex' ;;
+        *) display_agent='Agent' ;;
+    esac
+    urgency=normal
+    icon=dialog-information
+    if [[ "$event" == attention ]]; then
+        urgency=critical
+        icon=dialog-warning
+    fi
+
+    # Prefer logo-first enriched delivery through agent_notifications.core -> dedicated Agent Notification Bar.
+    if /usr/bin/python3 -c '
+import os, sys
+script_path = os.path.realpath(sys.argv[1])
+repo_src = os.path.abspath(os.path.join(os.path.dirname(script_path), "..", "src"))
+if os.path.isdir(repo_src):
+    sys.path.insert(0, repo_src)
+from agent_notifications import core
+label, alias, agent_key, event_kind, source_node, message, project, tmux_ctx, urgency = sys.argv[2:11]
+win = core.find_ssh_window(label, alias, source_node)
+workspace = win["workspace_label"] if win else ""
+app = win["app"] if win else ""
+target = None
+if win:
+    target = {
+        "xid": win["xid"],
+        "desktop": win["desktop"],
+        "fallback_title": win["title"],
+        "fallback_class": "",
+    }
+msg_low = (message or "").lower()
+if event_kind == "attention":
+    if "permission" in msg_low:
+        status_kind = "permission"
+    elif "waiting" in msg_low or "idle" in msg_low:
+        status_kind = "idle"
+    elif "input" in msg_low:
+        status_kind = "input"
+    else:
+        status_kind = "attention"
+    detail = "" if message in ("Permission required.", "Input required.", "Waiting for input.", "Permission or input required.") else message
+else:
+    status_kind = "done"
+    detail = "" if msg_low in ("task completed.", "task completed") else message
+
+visuals = core.get_notification_visuals(
+    agent_key=agent_key,
+    event_kind=event_kind,
+    app=app,
+    cluster=label,
+)
+fields = core.format_card_fields(
+    detail=detail,
+    workspace=workspace,
+    app=app,
+    project="" if project == "-" else project,
+    tmux_label="" if tmux_ctx == "-" else tmux_ctx,
+    cluster=label,
+    source_node=source_node,
+    status_kind=status_kind,
+)
+title, body = core.format_notification(
+    detail=detail,
+    workspace=workspace,
+    app=app,
+    project="" if project == "-" else project,
+    tmux_label="" if tmux_ctx == "-" else tmux_ctx,
+    cluster=label,
+    source_node=source_node,
+    status_kind=status_kind,
+)
+ok, _ = core.send_via_daemon_or_fallback({
+    "cmd": "notify",
+    "source_key": core.build_source_key(
+        agent_key=agent_key,
+        cluster=label,
+        source_node=source_node,
+        project="" if project == "-" else project,
+        tmux_ctx="" if tmux_ctx == "-" else tmux_ctx,
+    ),
+    "agent_key": agent_key,
+    "event_kind": event_kind,
+    "status_kind": fields["status_kind"],
+    "app_name": visuals["app_name"],
+    "app_icon": visuals["app_icon"],
+    "icon": visuals["app_icon"],
+    "image_path": visuals["image_path"],
+    "workspace": fields["loc"],
+    "title": title,
+    "meta": fields["meta"],
+    "detail": fields["detail"],
+    "body": body,
+    "urgency": urgency,
+    "expire_ms": 12000,
+    "target": target,
+})
+raise SystemExit(0 if ok else 1)
+' "$0" "$label" "$alias" "$agent" "$event" "$source_node" "$message" "${project:--}" "${tmux_ctx:--}" "$urgency" 2>/dev/null; then
+        return 0
+    fi
+
+    # Fallback: plain notify-send
+    title="[$label]"
+    [[ -n "$project" && "$project" != '-' ]] && title="[$label] · $project"
+    body="$message · node $source_node"
+    [[ -n "$tmux_ctx" && "$tmux_ctx" != '-' ]] && body="tmux $tmux_ctx · $body"
+
+    runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    if [[ -z ${DBUS_SESSION_BUS_ADDRESS-} && -S "$runtime_dir/bus" ]]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+    fi
+    if ! /usr/bin/notify-send \
+        --app-name="$label · SSH" \
+        --urgency="$urgency" \
+        --icon="$icon" \
+        --expire-time=12000 \
+        "$title" "$body"; then
+        log "Notification delivery failed for $label ($agent/$event)."
+    fi
+}
+
+watch_host() {
+    local label=$1 alias=$2 control_path=${3-}
+    local safe_alias offset_file seen_file offset start remote_command ssh_rc
+    local err_file began ran waited delay=$backoff_min refused=0
+    local -a ssh_args
+    safe_alias=${alias//[^A-Za-z0-9_.-]/_}
+    offset_file="$state_dir/$safe_alias.offset"
+    seen_file="$state_dir/$safe_alias.seen"
+    err_file="$state_dir/$safe_alias.ssherr"
+    [[ -f "$seen_file" ]] || : >"$seen_file"
+    ( umask 077; : >"$err_file" )
+
+    while true; do
+        offset=0
+        if [[ -r "$offset_file" ]]; then
+            IFS= read -r offset <"$offset_file" || offset=0
+        fi
+        [[ "$offset" =~ ^[0-9]+$ ]] || offset=0
+        start=$((offset + 1))
+
+        # Only the validated numeric cursor is interpolated. All paths are
+        # fixed on the remote side, and the SSH alias is separately validated.
+        remote_command="umask 077; event_file=\$HOME/.cache/agent-notifications; mkdir -p \"\$HOME/.cache\"; touch \"\$event_file\"; chmod 600 \"\$event_file\" 2>/dev/null || true; size=\$(wc -c <\"\$event_file\"); if [ \"\$size\" -lt $offset ]; then printf '__AGENT_NOTIFICATION_STREAM__\\tRESET\\n'; stream_start=1; else printf '__AGENT_NOTIFICATION_STREAM__\\tOK\\n'; stream_start=$start; fi; exec tail -c +\"\$stream_start\" -F -- \"\$event_file\""
+
+        ssh_args=(
+            -T
+            -o BatchMode=yes
+            -o ConnectTimeout=15
+            -o ConnectionAttempts=1
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=3
+        )
+        if [[ -n "$control_path" ]]; then
+            ssh_args+=(
+                -o ControlMaster=auto
+                -o ControlPath="$control_path"
+                -o ControlPersist=600
+            )
+        fi
+
+        began=$SECONDS
+        /usr/bin/ssh "${ssh_args[@]}" "$alias" "$remote_command" 2>"$err_file" |
+        (
+            stream_started=0
+            while IFS= read -r line; do
+                if [[ "$line" == $'__AGENT_NOTIFICATION_STREAM__\tRESET' ]]; then
+                    write_offset "$offset_file" 0
+                    stream_started=1
+                    log "$label stream connected after a remote log reset."
+                    continue
+                elif [[ "$line" == $'__AGENT_NOTIFICATION_STREAM__\tOK' ]]; then
+                    stream_started=1
+                    log "$label stream connected."
+                    continue
+                fi
+                (( stream_started == 1 )) || continue
+
+                current_offset=0
+                if [[ -r "$offset_file" ]]; then
+                    IFS= read -r current_offset <"$offset_file" || current_offset=0
+                fi
+                [[ "$current_offset" =~ ^[0-9]+$ ]] || current_offset=0
+                line_bytes=${#line}
+                new_offset=$((current_offset + line_bytes + 1))
+
+                IFS=$'\t' read -r event_id agent event source_node message project tmux_ctx extra <<<"$line"
+                # Accept legacy 5-column and enriched 7-column records.
+                # Advance past malformed records so one damaged line cannot
+                # create a reconnect loop. Never print its contents.
+                if [[ -n ${extra-} || ! ${event_id-} =~ ^[A-Za-z0-9._:-]+$ || ! ${agent-} =~ ^(claude|codex)$ || ! ${event-} =~ ^(complete|attention)$ || -z ${source_node-} || -z ${message-} ]]; then
+                    write_offset "$offset_file" "$new_offset"
+                    log "$label produced a malformed notification record; skipped it."
+                    continue
+                fi
+
+                if grep -Fqx -- "$event_id" "$seen_file"; then
+                    write_offset "$offset_file" "$new_offset"
+                    continue
+                fi
+
+                # Persist deduplication state before showing the popup, so an
+                # SSH reconnect or service restart cannot replay it.
+                remember_event "$seen_file" "$event_id"
+                write_offset "$offset_file" "$new_offset"
+                show_notification "$label" "$alias" "$agent" "$event" "$source_node" "$message" "${project:--}" "${tmux_ctx:--}"
+                log "Delivered $agent/$event from $label ($source_node)."
+            done
+        )
+        ssh_rc=${PIPESTATUS[0]}
+        ran=$((SECONDS - began))
+        if [[ -s "$err_file" ]]; then
+            log "$label ssh said: $(tail -n 1 -- "$err_file" | tr -cd '[:print:]' | cut -c1-200)"
+        fi
+
+        # Backoff and give-up policy. A stream that stayed up for
+        # at least $healthy_secs is healthy: reset. Otherwise double the delay up
+        # to $backoff_max. If the login itself keeps being refused, stop hammering
+        # the host: log once, then probe only every $park_secs (never exit, so the
+        # other hosts keep running and Restart=always cannot start a fast loop).
+        if (( ran >= healthy_secs )); then
+            delay=$backoff_min
+            refused=0
+        elif grep -qs 'Permission denied' "$err_file"; then
+            refused=$((refused + 1))
+        else
+            refused=0
+        fi
+        if (( refused >= giveup_after )); then
+            # On MFA clusters BatchMode is refused whenever the owner's multiplexed
+            # master session is gone, and works again as soon as they log in. So while
+            # parked, poll for a master (local control socket only, no server contact)
+            # and resume at once when one appears; otherwise probe the server again
+            # after $park_secs.
+            log "$label SSH login refused $refused times in a row; giving up for now. Checking every ${poll_secs}s for an SSH master session, full retry in $((park_secs / 3600)) h (or restart this service)."
+            waited=0
+            while (( waited < park_secs )); do
+                sleep "$poll_secs"
+                waited=$((waited + poll_secs))
+                if /usr/bin/ssh -O check "$alias" >/dev/null 2>&1; then
+                    log "$label an SSH master session is up again; resuming."
+                    refused=0
+                    delay=$backoff_min
+                    break
+                fi
+            done
+        else
+            log "$label SSH stream ended (status $ssh_rc, up ${ran}s); reconnecting in ${delay} seconds."
+            sleep "$delay"
+            if (( ran < healthy_secs )); then
+                delay=$((delay * 2))
+                (( delay > backoff_max )) && delay=$backoff_max
+            fi
+        fi
+    done
+}
+
+pids=()
+while IFS=$'\t' read -r label alias control_path extra; do
+    [[ -z "$label" || "$label" == \#* ]] && continue
+    safe_alias=${alias//[^A-Za-z0-9_.-]/_}
+    if [[ -n ${extra-} || ! "$alias" =~ ^[A-Za-z0-9_.-]+$ || ( -n "$control_path" && "$control_path" != "$state_dir/ssh-$safe_alias.sock" ) ]]; then
+        log 'Skipped an invalid host configuration line.'
+        continue
+    fi
+    watch_host "$label" "$alias" "$control_path" &
+    pids+=("$!")
+done <"$hosts_file"
+
+if (( ${#pids[@]} == 0 )); then
+    log 'No valid remote hosts are configured.'
+    exit 1
+fi
+
+cleanup() {
+    trap - EXIT INT TERM
+    kill "${pids[@]}" 2>/dev/null || true
+    wait 2>/dev/null || true
+}
+trap 'cleanup; exit 0' INT TERM
+trap 'status=$?; cleanup; exit "$status"' EXIT
+wait "${pids[@]}"
